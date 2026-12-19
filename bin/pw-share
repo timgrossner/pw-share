@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Stream one local PipeWire audio source to a remote PipeWire sink via SSH."""
+
+import argparse
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def remote_player_command(rate: int, channels: int, sink: str | None, sample_format: str = "s16") -> str:
+    """Build the remote command; quote the selected node as one shell argument."""
+    args = ["pw-play", "--raw", "--rate", str(rate), "--channels", str(channels), "--format", sample_format]
+    if sink:
+        args.extend(["--target", sink])
+    args.append("-")
+    return "exec " + shlex.join(args)
+
+
+def remote_command(rate: int, channels: int, sample_format: str, sink: str | None = None, device_name: str | None = None) -> str:
+    """Build a remote player command, optionally creating a virtual capture device."""
+    args = ["pw-play", "--raw", "--rate", str(rate), "--channels", str(channels), "--format", sample_format]
+    if device_name is not None:
+        args.extend(["--target", device_name])
+    elif sink:
+        args.extend(["--target", sink])
+    args.append("-")
+    if device_name is None:
+        return "exec " + shlex.join(args)
+
+    return "\n".join([
+        "set -eu",
+        f"device={shlex.quote(device_name)}",
+        'case "$device" in *[!A-Za-z0-9._-]*|"") echo "pw-share: device name must use letters, numbers, dot, underscore or hyphen" >&2; exit 2;; esac',
+        'if pactl list short sinks | awk -F \'\\t\' -v n="$device" \'$2 == n { found=1 } END { exit !found }\'; then',
+        '  echo "pw-share: sink $device already exists; refusing to remove or overwrite it" >&2; exit 2',
+        "fi",
+        'if pactl list short sources | awk -F \'\\t\' -v n="${device}_input" \'$2 == n { found=1 } END { exit !found }\'; then',
+        '  echo "pw-share: source ${device}_input already exists; refusing to remove or overwrite it" >&2; exit 2',
+        "fi",
+        'sink_module=$(pactl load-module module-null-sink "sink_name=$device" "sink_properties=device.description=Network_Microphone")',
+        'source_module=',
+        'cleanup() { if [ -n "$source_module" ]; then pactl unload-module "$source_module" >/dev/null 2>&1 || :; fi; pactl unload-module "$sink_module" >/dev/null 2>&1 || :; }',
+        "trap cleanup EXIT",
+        "trap 'exit 129' HUP",
+        "trap 'exit 130' INT",
+        "trap 'exit 143' TERM",
+        'source_module=$(pactl load-module module-remap-source "master=$device.monitor" "source_name=${device}_input" "source_properties=device.description=Network_Microphone_Input")',
+        'pactl set-sink-mute "$device" 0 >/dev/null',
+        shlex.join(args),
+    ])
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Send a local PipeWire audio source to a remote PipeWire sink over SSH."
+    )
+    p.add_argument("host", nargs="?", help="SSH destination, e.g. user@other-host")
+    p.add_argument("--source", help="local PipeWire source node name or serial (required to stream)")
+    p.add_argument("--sink", help="remote PipeWire sink node name or serial (default: remote default sink)")
+    p.add_argument("--device", default="network_mic", help="remote virtual microphone name (default: network_mic); use 'none' for direct sink playback")
+    p.add_argument("--rate", type=int, default=48000, help="PCM sample rate (default: 48000)")
+    p.add_argument("--channels", type=int, default=2, help="channel count (default: 2)")
+    p.add_argument("--format", choices=("s16", "f32"), default="s16", help="raw PCM format (default: s16)")
+    p.add_argument("--latency", default="100ms", help="PipeWire stream latency (default: 100ms)")
+    p.add_argument("--list", action="store_true", help="show local PipeWire nodes, then exit")
+    return p
+
+
+def main(argv=None) -> int:
+    args = parser().parse_args(argv)
+    if args.list:
+        try:
+            return subprocess.run(["wpctl", "status", "-n"], check=False).returncode
+        except FileNotFoundError:
+            print("pw-share: wpctl not found (install PipeWire's wireplumber tools)", file=sys.stderr)
+            return 127
+
+    if not args.host or not args.source:
+        parser().error("host and --source are required unless --list is used")
+    if args.rate <= 0 or args.channels <= 0:
+        parser().error("--rate and --channels must be positive")
+    for binary in ("pw-record", "ssh"):
+        if shutil.which(binary) is None:
+            print(f"pw-share: required command not found: {binary}", file=sys.stderr)
+            return 127
+
+    device_name = None if args.device.lower() == "none" else args.device
+    if device_name is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", device_name):
+        parser().error("--device must be 1-128 letters, digits, dot, underscore or hyphen; use 'none' to disable")
+    if device_name and args.sink:
+        parser().error("--sink cannot be combined with the default virtual-device mode; use --device none for direct playback")
+
+    capture = [
+        "pw-record", "--raw", "--rate", str(args.rate), "--channels", str(args.channels),
+        "--format", args.format, "--latency", args.latency, "--target", args.source, "-",
+    ]
+    remote = remote_command(args.rate, args.channels, args.format, args.sink, device_name)
+    transmit = ["ssh", "-T", args.host, remote]
+    target = f"virtual source {device_name}_input on {args.host!r}" if device_name else f"sink {args.sink or 'default'} on {args.host!r}"
+    print(f"Streaming PipeWire source {args.source!r} to {target}. Ctrl-C stops.", file=sys.stderr)
+
+    recorder = player = None
+    try:
+        recorder = subprocess.Popen(capture, stdout=subprocess.PIPE)
+        player = subprocess.Popen(transmit, stdin=recorder.stdout)
+        recorder.stdout.close()  # Let SSH/player exit propagate as a broken pipe to capture.
+        player_status = player.wait()
+        if player_status != 0:
+            print(f"pw-share: remote playback/SSH exited with status {player_status}", file=sys.stderr)
+        recorder.terminate()
+        recorder.wait(timeout=3)
+        return player_status
+    except KeyboardInterrupt:
+        return 130
+    except FileNotFoundError as exc:
+        print(f"pw-share: {exc}", file=sys.stderr)
+        return 127
+    except BrokenPipeError:
+        return 1
+    finally:
+        for process in (player, recorder):
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
