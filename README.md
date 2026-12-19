@@ -1,6 +1,6 @@
 # pw-share
 
-Stream a local PipeWire audio source to a virtual microphone on a remote Linux host over SSH. Raw PCM travels through the encrypted SSH connection; no network audio port is opened. The receiver needs a running PipeWire/PipeWire-Pulse session plus `pactl` and `pw-play`; the sender needs `pw-record` and SSH.
+Share audio between PipeWire hosts over encrypted SSH, with no network audio port.
 
 ## Install
 
@@ -8,39 +8,47 @@ Stream a local PipeWire audio source to a virtual microphone on a remote Linux h
 install -Dm755 bin/pw-share ~/.local/bin/pw-share
 ```
 
-## Use
+The sending/capturing host needs `pw-record` and SSH. The receiving/playback host needs `pw-play` and SSH. For the forward virtual-microphone mode, the receiver also needs `pactl` and a PipeWire-Pulse session.
 
-List local PipeWire nodes:
+## Forward: local source to remote virtual microphone
 
-```sh
-pw-share --list
-```
-
-Create `Network_Microphone` (sink) and `Network_Microphone_Input` (source) on the remote host, forwarding the local mic:
+Create a virtual sink and capture source on the remote host, forwarding the local mic:
 
 ```sh
-pw-share user@other-host --source alsa_input.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Mic__source
+pw-share user@other-host --source alsa_input.example
 ```
 
-On the receiving host, choose **Network_Microphone_Input** as the input device. Its raw sink monitor is also named `network_mic.monitor`.
+Select **Network_Microphone_Input** as an input on the remote machine. Name the device with `--device studio_feed`; this creates `studio_feed_input` and its playback sink. Existing same-name devices are not replaced. Stop with Ctrl-C; normally both temporary modules are unloaded.
 
-Use a different virtual device name:
-
-```sh
-pw-share user@other-host --source alsa_input.example --device studio_feed
-```
-
-This publishes the capture source `studio_feed_input` and sink monitor `studio_feed.monitor`. Existing devices with these names are never removed or replaced; if a name collision is found, the receiver refuses to start.
-
-Stop with Ctrl-C. The remote sink and source modules are unloaded in cleanup when the stream exits. If the SSH connection drops abruptly, the remote shell can be killed before its cleanup trap runs; stale devices can then be removed on that host using `pactl list short modules` to find IDs and `pactl unload-module ID`.
-
-To retain the older behavior of playing directly into a remote sink instead of creating a virtual microphone:
+To play into a remote output sink directly rather than create a virtual microphone:
 
 ```sh
 pw-share user@other-host --source alsa_input.example --device none --sink alsa_output.example
 ```
 
-Node names/serials can be listed locally with `pw-share --list`; use `wpctl status -n` on the receiver to list its nodes. SSH key authentication is recommended. The command streams one source, not a whole PipeWire graph; select a monitor source if you want to send an output mix. Defaults are 48 kHz stereo.
+## Reverse: remote playback to local speakers/headphones
+
+Capture the remote host's playback and play it through this host's default output:
+
+```sh
+pw-share user@other-host --reverse
+```
+
+Select a particular remote output sink when needed:
+
+```sh
+pw-share user@other-host --reverse --sink alsa_output.example
+```
+
+This mode asks remote `pw-record` to capture the sink's output monitor (`stream.capture.sink=true`) and streams raw PCM back over SSH to local `pw-play`. The remote PipeWire session is the one belonging to the SSH user; ensure that account can access its PipeWire session. The `--sink` option here selects the **remote output being captured**.
+
+## Common options
+
+- `--rate 48000`, `--channels 2`, `--format s16|f32` set the PCM wire format; both ends use the same values.
+- `--latency 100ms` sets the PipeWire stream latency.
+- `--list` lists local PipeWire nodes; use `wpctl status -n` on the remote host to list remote sinks.
+
+To stream an output mix, select a monitor source with forward `--source`; reverse mode captures an output sink directly. SSH key authentication is recommended.
 
 ## Tests
 

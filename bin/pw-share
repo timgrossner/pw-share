@@ -18,6 +18,15 @@ def remote_player_command(rate: int, channels: int, sink: str | None, sample_for
     return "exec " + shlex.join(args)
 
 
+def remote_capture_command(rate: int, channels: int, sample_format: str, sink: str | None = None, latency: str = "100ms") -> str:
+    """Capture playback from a remote PipeWire sink's monitor as raw PCM."""
+    args = ["pw-record", "--raw", "--rate", str(rate), "--channels", str(channels), "--format", sample_format, "--latency", latency]
+    if sink:
+        args.extend(["--target", sink])
+    args.extend(["-P", '{"stream.capture.sink":true}', "-"])
+    return "exec " + shlex.join(args)
+
+
 def remote_command(rate: int, channels: int, sample_format: str, sink: str | None = None, device_name: str | None = None) -> str:
     """Build a remote player command, optionally creating a virtual capture device."""
     args = ["pw-play", "--raw", "--rate", str(rate), "--channels", str(channels), "--format", sample_format]
@@ -54,12 +63,13 @@ def remote_command(rate: int, channels: int, sample_format: str, sink: str | Non
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Send a local PipeWire audio source to a remote PipeWire sink over SSH."
+        description="Share PipeWire audio to or from a remote host over SSH."
     )
     p.add_argument("host", nargs="?", help="SSH destination, e.g. user@other-host")
-    p.add_argument("--source", help="local PipeWire source node name or serial (required to stream)")
-    p.add_argument("--sink", help="remote PipeWire sink node name or serial (default: remote default sink)")
-    p.add_argument("--device", default="network_mic", help="remote virtual microphone name (default: network_mic); use 'none' for direct sink playback")
+    p.add_argument("--reverse", action="store_true", help="capture playback from the SSH host and play it locally")
+    p.add_argument("--source", help="local PipeWire source node name or serial (required to stream forward)")
+    p.add_argument("--sink", help="remote sink: forward playback target or reverse capture output (default: remote default sink)")
+    p.add_argument("--device", default="network_mic", help="remote virtual microphone in forward mode (default: network_mic); use 'none' for direct sink playback")
     p.add_argument("--rate", type=int, default=48000, help="PCM sample rate (default: 48000)")
     p.add_argument("--channels", type=int, default=2, help="channel count (default: 2)")
     p.add_argument("--format", choices=("s16", "f32"), default="s16", help="raw PCM format (default: s16)")
@@ -77,14 +87,60 @@ def main(argv=None) -> int:
             print("pw-share: wpctl not found (install PipeWire's wireplumber tools)", file=sys.stderr)
             return 127
 
-    if not args.host or not args.source:
-        parser().error("host and --source are required unless --list is used")
+    if not args.host:
+        parser().error("host is required")
     if args.rate <= 0 or args.channels <= 0:
         parser().error("--rate and --channels must be positive")
-    for binary in ("pw-record", "ssh"):
+    binaries = ("ssh", "pw-play") if args.reverse else ("pw-record", "ssh")
+    for binary in binaries:
         if shutil.which(binary) is None:
             print(f"pw-share: required command not found: {binary}", file=sys.stderr)
             return 127
+
+    if args.reverse:
+        if args.source:
+            parser().error("--source cannot be used with --reverse")
+        remote = remote_capture_command(args.rate, args.channels, args.format, args.sink, args.latency)
+        transmit = ["ssh", "-T", args.host, remote]
+        playback = ["pw-play", "--raw", "--rate", str(args.rate), "--channels", str(args.channels), "--format", args.format, "-"]
+        print(f"Streaming playback from {args.host!r}{f' sink {args.sink!r}' if args.sink else ''} to this host's default output. Ctrl-C stops.", file=sys.stderr)
+        remote_recorder = local_player = None
+        try:
+            remote_recorder = subprocess.Popen(transmit, stdout=subprocess.PIPE)
+            local_player = subprocess.Popen(playback, stdin=remote_recorder.stdout)
+            remote_recorder.stdout.close()
+            player_status = local_player.wait()
+            if player_status != 0:
+                print(f"pw-share: local playback exited with status {player_status}", file=sys.stderr)
+            if remote_recorder.poll() is None:
+                remote_recorder.terminate()
+                try:
+                    remote_status = remote_recorder.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    remote_recorder.kill()
+                    remote_status = remote_recorder.wait()
+            else:
+                remote_status = remote_recorder.wait()
+            return player_status if player_status != 0 else remote_status
+        except KeyboardInterrupt:
+            return 130
+        except FileNotFoundError as exc:
+            print(f"pw-share: {exc}", file=sys.stderr)
+            return 127
+        finally:
+            for process in (local_player, remote_recorder):
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+
+    if not args.source:
+        parser().error("--source is required unless --list or --reverse is used")
+    if args.rate <= 0 or args.channels <= 0:
+        parser().error("--rate and --channels must be positive")
 
     device_name = None if args.device.lower() == "none" else args.device
     if device_name is not None and not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", device_name):

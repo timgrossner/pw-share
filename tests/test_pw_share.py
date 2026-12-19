@@ -103,6 +103,67 @@ cat >/dev/null
         recorder.stdout.close.assert_called_once()
         recorder.terminate.assert_called_once()
 
+    def test_reverse_requires_an_ssh_host(self):
+        with self.assertRaises(SystemExit) as exc:
+            pw_share.main(["--reverse"])
+        self.assertEqual(exc.exception.code, 2)
+
+    @mock.patch.object(pw_share.shutil, "which", return_value="/usr/bin/mock")
+    @mock.patch.object(pw_share.subprocess, "Popen")
+    def test_reverse_cli_streams_remote_sink_monitor_to_local_playback(self, popen, _which):
+        remote = mock.Mock()
+        remote.stdout = mock.Mock()
+        remote.wait.return_value = 0
+        remote.poll.side_effect = [None, 0]
+        local = mock.Mock()
+        local.wait.return_value = 0
+        local.poll.return_value = 0
+        popen.side_effect = [remote, local]
+
+        self.assertEqual(pw_share.main(["radio@remote", "--reverse", "--sink", "alsa_output.remote"]), 0)
+        capture = popen.call_args_list[0].args[0]
+        playback = popen.call_args_list[1].args[0]
+        self.assertEqual(capture[:3], ["ssh", "-T", "radio@remote"])
+        self.assertIn("pw-record", capture[3])
+        self.assertIn('stream.capture.sink', capture[3])
+        self.assertIn("--target alsa_output.remote", capture[3])
+        self.assertIn("--latency 100ms", capture[3])
+        self.assertEqual(playback[:2], ["pw-play", "--raw"])
+        self.assertIs(popen.call_args_list[1].kwargs["stdin"], remote.stdout)
+        remote.stdout.close.assert_called_once()
+        remote.terminate.assert_called_once()
+
+    def test_reverse_transport_carries_remote_pcm_into_local_player(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bindir = pathlib.Path(temp_dir)
+            received = bindir / "received.pcm"
+            remote_call = bindir / "remote-args.txt"
+            ssh = bindir / "ssh"
+            recorder = bindir / "pw-record"
+            player = bindir / "pw-play"
+            ssh.write_text('''#!/bin/sh
+[ "$1" = "-T" ] || exit 10
+[ "$2" = "radio@remote" ] || exit 11
+exec bash -c "$3"
+''')
+            recorder.write_text('''#!/bin/sh
+printf '%s\\n' "$*" > "$REMOTE_ARGS"
+printf '\\001\\002\\003\\004'
+''')
+            player.write_text('''#!/bin/sh
+[ "$1" = "--raw" ] || exit 20
+cat > "$RECEIVED_PCM"
+''')
+            for path in (ssh, recorder, player):
+                path.chmod(0o755)
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", RECEIVED_PCM=str(received), REMOTE_ARGS=str(remote_call))
+            result = pw_share.subprocess.run([str(SCRIPT), "radio@remote", "--reverse", "--sink", "alsa_output.remote"], capture_output=True, env=env, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(received.read_bytes(), bytes([1, 2, 3, 4]))
+            args = remote_call.read_text()
+            self.assertIn("--target alsa_output.remote", args)
+            self.assertIn('stream.capture.sink', args)
+
     def test_cli_requires_host_and_source(self):
         with self.assertRaises(SystemExit) as exc:
             pw_share.main([])
