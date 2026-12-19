@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Manage forward and reverse pw-share streams as one user service."""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import os
+import pathlib
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    host: str
+    source: str
+    device: str = "network_mic"
+    sink: str = ""
+    rate: int = 48000
+    channels: int = 2
+    sample_format: str = "s16"
+    latency: str = "100ms"
+
+
+def load_config(path: pathlib.Path) -> ServiceConfig:
+    parser = configparser.ConfigParser()
+    if not parser.read(path):
+        raise ValueError(f"config not found or unreadable: {path}")
+    if not parser.has_section("share"):
+        raise ValueError("config must contain a [share] section")
+    section = parser["share"]
+    host = section.get("host", "").strip()
+    source = section.get("source", "").strip()
+    if not host:
+        raise ValueError("[share] host is required")
+    if not source:
+        raise ValueError("[share] source is required")
+    rate = section.getint("rate", 48000)
+    channels = section.getint("channels", 2)
+    sample_format = section.get("format", "s16").strip()
+    if rate <= 0 or channels <= 0:
+        raise ValueError("rate and channels must be positive")
+    if sample_format not in {"s16", "f32"}:
+        raise ValueError("format must be s16 or f32")
+    return ServiceConfig(
+        host=host,
+        source=source,
+        device=section.get("device", "network_mic").strip(),
+        sink=section.get("sink", "").strip(),
+        rate=rate,
+        channels=channels,
+        sample_format=sample_format,
+        latency=section.get("latency", "100ms").strip(),
+    )
+
+
+def build_commands(config: ServiceConfig, executable: str = "pw-share") -> tuple[list[str], list[str]]:
+    common = ["--rate", str(config.rate), "--channels", str(config.channels), "--format", config.sample_format, "--latency", config.latency]
+    forward = [executable, config.host, "--source", config.source, "--device", config.device, *common]
+    reverse = [executable, config.host, "--reverse", *common]
+    if config.sink:
+        reverse.extend(["--sink", config.sink])
+    return forward, reverse
+
+
+def _default_path() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config")) / "pw-share" / "service.ini"
+
+
+def install_files(executable: pathlib.Path | str, config_root: pathlib.Path | None = None) -> tuple[pathlib.Path, pathlib.Path]:
+    root = config_root or pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config"))
+    unit = root / "systemd/user/pw-share.service"
+    config = root / "pw-share/service.ini"
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    unit_text = f"""[Unit]
+Description=Forward and reverse PipeWire audio over SSH
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart={shlex.quote(str(pathlib.Path(executable).resolve()))} run --config {shlex.quote(str(config))}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+"""
+    unit.write_text(unit_text)
+    if not config.exists():
+        config.write_text("""# Edit this file, then run: systemctl --user restart pw-share.service
+[share]
+host = user@remote-host
+source = YOUR_LOCAL_SOURCE
+# Optional remote output sink captured by reverse mode. Blank uses remote default.
+sink =
+# Forward mode creates this remote virtual capture device.
+device = network_mic
+rate = 48000
+channels = 2
+format = s16
+latency = 100ms
+""")
+        config.chmod(0o600)
+    return unit, config
+
+
+def run_service(config_path: pathlib.Path, executable: str | None = None) -> int:
+    config = load_config(config_path)
+    program = executable or str(pathlib.Path(__file__).resolve().with_name("pw-share"))
+    forward, reverse = build_commands(config, program)
+    children: list[subprocess.Popen] = []
+    stopping = False
+    service_status = 0
+
+    def stop(_signum=None, _frame=None):
+        nonlocal stopping
+        stopping = True
+        for child in reversed(children):
+            if child.poll() is None:
+                child.send_signal(signal.SIGINT)
+
+    old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    try:
+        for command in (forward, reverse):
+            children.append(subprocess.Popen(command, start_new_session=True))
+        while not stopping:
+            for child in children:
+                status = child.poll()
+                if status is not None:
+                    service_status = status if status > 0 else 1
+                    print(f"pw-share-service: child exited with status {status}; stopping paired stream", file=sys.stderr)
+                    stop()
+                    break
+            if not stopping:
+                time.sleep(0.25)
+        for child in reversed(children):
+            if child.poll() is None:
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        return service_status
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
+
+
+def service_status() -> int:
+    result = subprocess.run(["systemctl", "--user", "is-active", "pw-share.service"], check=False, capture_output=True, text=True)
+    print(result.stdout.strip() or result.stderr.strip() or "unknown")
+    return 0 if result.returncode == 0 else result.returncode
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Manage forward and reverse pw-share streams as one service")
+    sub = parser.add_subparsers(dest="action", required=True)
+    install = sub.add_parser("install", help="install a user systemd unit and example config")
+    install.add_argument("--config-root", type=pathlib.Path, help=argparse.SUPPRESS)
+    run = sub.add_parser("run", help="run both audio directions under a supervisor")
+    run.add_argument("--config", type=pathlib.Path, default=_default_path())
+    run.add_argument("--executable", help=argparse.SUPPRESS)
+    sub.add_parser("start", help="start the user systemd service")
+    sub.add_parser("stop", help="stop the user systemd service")
+    sub.add_parser("restart", help="restart the user systemd service")
+    sub.add_parser("status", help="show user systemd service status")
+    args = parser.parse_args(argv)
+    if args.action == "install":
+        unit, config = install_files(pathlib.Path(sys.argv[0]), args.config_root)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        print(f"Installed {unit}\nConfig: {config}\nEdit config, then run: pw-share-service start")
+        return 0
+    if args.action == "run":
+        try:
+            return run_service(args.config, args.executable)
+        except (OSError, ValueError) as exc:
+            print(f"pw-share-service: {exc}", file=sys.stderr)
+            return 1
+    if args.action == "status":
+        return service_status()
+    return subprocess.run(["systemctl", "--user", args.action, "pw-share.service"], check=False).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
